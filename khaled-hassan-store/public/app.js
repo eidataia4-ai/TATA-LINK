@@ -1,7 +1,7 @@
 const $ = (s) => document.querySelector(s);
 const money = (n) => Number(n || 0).toLocaleString('ar-EG',{minimumFractionDigits:2,maximumFractionDigits:2}) + ' ج.م';
 let categories = [], products = [], activeCategory = 'all', cart = [];
-let knownOrderIds = new Set(), orderPollTimer = null, alertAudioContext = null, alertsEnabled = false;
+let knownOrderIds = new Set(), orderPollTimer = null, alertAudioContext = null, alertsEnabled = false, adminOrdersInitialized = false;
 const statusNames = {new:'جديد',preparing:'قيد التجهيز',out_for_delivery:'قيد التوصيل',delivered:'تم التوصيل',cancelled:'ملغي'};
 async function api(url, options={}) {
   const r = await fetch(url,{credentials:'same-origin',headers:{'Content-Type':'application/json',...(options.headers||{})},...options});
@@ -69,7 +69,7 @@ async function pollNewOrders(){
     const orders=await api('/api/admin/orders');
     const freshIds=orders.filter(o=>o.status==='new').map(o=>String(o.id));
     const arrived=freshIds.filter(id=>!knownOrderIds.has(id));
-    if(knownOrderIds.size && arrived.length){
+    if(adminOrdersInitialized && arrived.length){
       playOrderAlert();
       $('#alertStatus').textContent='وصل '+arrived.length+' طلب جديد للتو.';
       if('Notification' in window && Notification.permission==='granted'){
@@ -100,6 +100,7 @@ async function loadAdmin(){
   $('#adminProducts').innerHTML=prods.map(p=>'<div class="admin-row"><span>'+esc(p.name)+' · '+money(p.price)+(p.sale_type==='weight'?' / كيلو':'')+'</span><span><button data-edit-product="'+p.id+'">تعديل</button> <button data-delete-product="'+p.id+'">حذف</button></span></div>').join('')||'<p class="message">لم تتم إضافة منتجات بعد.</p>';
   renderAdminOrders(orders);
   knownOrderIds=new Set(orders.filter(o=>o.status==='new').map(o=>String(o.id)));
+  adminOrdersInitialized=true;
   if(orderPollTimer)clearInterval(orderPollTimer);
   orderPollTimer=setInterval(pollNewOrders,12000);
 }
