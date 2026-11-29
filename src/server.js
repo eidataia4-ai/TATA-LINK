@@ -131,11 +131,17 @@ wss.on("connection", ws => {
   }
   device.socket = ws;
   device.connected = true;
+  let windowStartedAt = Date.now();
+  let messageCount = 0;
 
   ws.on("message", raw => {
+    const now = Date.now();
+    if (now - windowStartedAt >= 60_000) { windowStartedAt = now; messageCount = 0; }
+    messageCount += 1;
+    if (messageCount > 120) return ws.close(4008, "Rate limit exceeded");
     let message;
     try { message = JSON.parse(raw.toString()); } catch { return; }
-    const allowed = new Set(["offer", "answer", "ice-candidate", "clipboard", "file-offer", "ping"]);
+    const allowed = new Set(["offer", "answer", "ice-candidate", "ping"]);
     if (!message || typeof message !== "object" || !allowed.has(message.type)) return;
     if (typeof message.to !== "string" || message.to.length > 64) return;
     const target = devices.get(message.to);
