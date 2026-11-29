@@ -40,8 +40,20 @@ function showAdmin(){ $('#adminLogin').hidden=true;$('#adminDashboard').hidden=f
 $('#loginForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{await api('/api/admin/login',{method:'POST',body:JSON.stringify({username:f.get('username'),password:f.get('password')})});$('#loginMsg').textContent='';showAdmin();}catch(err){$('#loginMsg').textContent=err.message;}};
 $('#changePasswordForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);const currentPassword=f.get('currentPassword'),newPassword=f.get('newPassword');if(newPassword!==f.get('confirmPassword')){$('#passwordMsg').textContent='تأكيد كلمة المرور غير مطابق';return;}try{const d=await api('/api/admin/change-password',{method:'POST',body:JSON.stringify({currentPassword,newPassword})});$('#passwordMsg').textContent=d.message;e.target.reset();}catch(err){$('#passwordMsg').textContent=err.message;}};
 $('#logout').onclick=async()=>{await api('/api/admin/logout',{method:'POST',body:'{}'});$('#adminDashboard').hidden=true;$('#adminLogin').hidden=false;};
+function normalizeEgyptWhatsAppPhone(value){
+  let n=String(value??'').replace(/[٠-٩]/g,d=>String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).replace(/[۰-۹]/g,d=>String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[\\s()+.\\-]/g,'');
+  if(n.startsWith('00')) n=n.slice(2);
+  if(n.startsWith('+')) n=n.slice(1);
+  if(/^01[0125]\\d{8}$/.test(n)) n='2'+n;
+  else if(/^1[0125]\\d{8}$/.test(n)) n='20'+n;
+  return /^201[0125]\\d{8}$/.test(n)?n:null;
+}
 function renderAdminOrders(orders){
-  $('#adminOrders').innerHTML=orders.map(o=>'<div class="order-card"><b>'+esc(o.order_code)+' · '+esc(o.customer_name)+'</b><p>'+esc(o.phone)+' · '+esc(o.address)+'<br>الإجمالي: '+money(o.total)+' · '+new Date(o.created_at).toLocaleString('ar-EG')+'</p><p>'+o.items.map(i=>esc(i.name)+' × '+(i.grams?i.grams+' جم':i.quantity)).join('، ')+'</p><select data-status="'+o.id+'">'+Object.entries(statusNames).map(([k,v])=>'<option value="'+k+'" '+(o.status===k?'selected':'')+'>'+v+'</option>').join('')+'</select> <a href="https://wa.me/2'+String(o.phone).replace(/^0/,'')+'?text='+encodeURIComponent('بخصوص طلبك '+o.order_code) +'" target="_blank">واتساب العميل</a></div>').join('')||'<p class="message">لا توجد طلبات بعد.</p>';
+  $('#adminOrders').innerHTML=orders.map(o=>{
+    const waPhone=normalizeEgyptWhatsAppPhone(o.phone);
+    const waAction=waPhone?'<a href="https://wa.me/'+waPhone+'?text='+encodeURIComponent('بخصوص طلبك '+o.order_code)+'" target="_blank" rel="noopener noreferrer">واتساب العميل</a>':'<span class="message">رقم الهاتف غير صالح لواتساب</span>';
+    return '<div class="order-card"><b>'+esc(o.order_code)+' · '+esc(o.customer_name)+'</b><p>'+esc(o.phone)+' · '+esc(o.address)+'<br>الإجمالي: '+money(o.total)+' · '+new Date(o.created_at).toLocaleString('ar-EG')+'</p><p>'+o.items.map(i=>esc(i.name)+' × '+(i.grams?i.grams+' جم':i.quantity)).join('، ')+'</p><select data-status="'+o.id+'">'+Object.entries(statusNames).map(([k,v])=>'<option value="'+k+'" '+(o.status===k?'selected':'')+'>'+v+'</option>').join('')+'</select> '+waAction+'</div>';
+  }).join('')||'<p class="message">لا توجد طلبات بعد.</p>';
   const fresh=orders.filter(o=>o.status==='new').length;
   $('#newOrderBadge').textContent=fresh+' طلب جديد';
   $('#newOrderBadge').classList.toggle('has-new',fresh>0);
