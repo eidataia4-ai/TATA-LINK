@@ -194,7 +194,10 @@ class MainActivity : Activity() {
         executor.execute {
             try {
                 val items = request("GET", "$base/api/files/inbox", null, token).optJSONArray("files") ?: JSONArray()
-                if (items.length() == 0) runOnUiThread { showStatus("لا توجد طلبات ملفات واردة."); return@execute }
+                if (items.length() == 0) {
+                    runOnUiThread { showStatus("لا توجد طلبات ملفات واردة.") }
+                    return@execute
+                }
                 val item = items.getJSONObject(0)
                 incomingTransferId = item.getString("transferId")
                 incomingFileName = item.optString("name", "received-file")
