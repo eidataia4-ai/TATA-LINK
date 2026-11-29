@@ -9,6 +9,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const app = express();
+const sessionSecret = process.env.SESSION_SECRET || crypto.createHash('sha256').update(String(process.env.ADMIN_PASSWORD || '') + '|' + String(process.env.DATABASE_URL || '')).digest('hex');
 app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '3mb' }));
@@ -24,7 +25,7 @@ const pool = new Pool({
 app.use(session({
   store: new PgSession({ pool, tableName: 'user_sessions', createTableIfMissing: true }),
   name: 'kh.sid',
-  secret: process.env.SESSION_SECRET || 'development-only-change-this-secret-before-launch',
+  secret: sessionSecret,
   resave: false,
   saveUninitialized: false,
   cookie: { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', maxAge: 8 * 60 * 60 * 1000 }
@@ -154,7 +155,7 @@ app.post('/api/auth/request-otp', loginLimiter, (_req, res) => {
 
 app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
   const { phone, password } = req.body || {};
-  if (!process.env.ADMIN_PASSWORD || !process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
+  if (!process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD.length < 12 || sessionSecret.length < 32) {
     return res.status(503).json({ error: 'إعدادات الإدارة غير مكتملة على السيرفر' });
   }
   if (String(phone || '').replace(/\s/g, '') !== (process.env.ADMIN_PHONE || '01115248771') || !safeEqual(password, process.env.ADMIN_PASSWORD)) {
