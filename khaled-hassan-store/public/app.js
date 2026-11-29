@@ -1,6 +1,7 @@
 const $ = (s) => document.querySelector(s);
 const money = (n) => Number(n || 0).toLocaleString('ar-EG',{minimumFractionDigits:2,maximumFractionDigits:2}) + ' ج.م';
 let categories = [], products = [], activeCategory = 'all', cart = [];
+let knownOrderIds = new Set(), orderPollTimer = null, alertAudioContext = null, alertsEnabled = false;
 const statusNames = {new:'جديد',preparing:'قيد التجهيز',out_for_delivery:'قيد التوصيل',delivered:'تم التوصيل',cancelled:'ملغي'};
 async function api(url, options={}) {
   const r = await fetch(url,{credentials:'same-origin',headers:{'Content-Type':'application/json',...(options.headers||{})},...options});
@@ -39,7 +40,69 @@ function showAdmin(){ $('#adminLogin').hidden=true;$('#adminDashboard').hidden=f
 $('#loginForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{await api('/api/admin/login',{method:'POST',body:JSON.stringify({username:f.get('username'),password:f.get('password')})});$('#loginMsg').textContent='';showAdmin();}catch(err){$('#loginMsg').textContent=err.message;}};
 $('#changePasswordForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);const currentPassword=f.get('currentPassword'),newPassword=f.get('newPassword');if(newPassword!==f.get('confirmPassword')){$('#passwordMsg').textContent='تأكيد كلمة المرور غير مطابق';return;}try{const d=await api('/api/admin/change-password',{method:'POST',body:JSON.stringify({currentPassword,newPassword})});$('#passwordMsg').textContent=d.message;e.target.reset();}catch(err){$('#passwordMsg').textContent=err.message;}};
 $('#logout').onclick=async()=>{await api('/api/admin/logout',{method:'POST',body:'{}'});$('#adminDashboard').hidden=true;$('#adminLogin').hidden=false;};
-async function loadAdmin(){const [stats,prods,orders]=await Promise.all([api('/api/admin/stats'),api('/api/admin/products'),api('/api/admin/orders')]);$('#stats').innerHTML=[['الطلبات',stats.orders],['المنتجات',stats.products],['طلبات جديدة',stats.new_orders],['إجمالي المبيعات',money(stats.revenue)]].map(x=>'<div class="stat"><b>'+x[1]+'</b><small>'+x[0]+'</small></div>').join('');$('#adminProducts').innerHTML=prods.map(p=>'<div class="admin-row"><span>'+esc(p.name)+' · '+money(p.price)+(p.sale_type==='weight'?' / كيلو':'')+'</span><span><button data-edit-product="'+p.id+'">تعديل</button> <button data-delete-product="'+p.id+'">حذف</button></span></div>').join('')||'<p class="message">لم تتم إضافة منتجات بعد.</p>';$('#adminOrders').innerHTML=orders.map(o=>'<div class="order-card"><b>'+esc(o.order_code)+' · '+esc(o.customer_name)+'</b><p>'+esc(o.phone)+' · '+esc(o.address)+'<br>الإجمالي: '+money(o.total)+' · '+new Date(o.created_at).toLocaleString('ar-EG')+'</p><p>'+o.items.map(i=>esc(i.name)+' × '+(i.grams?i.grams+' جم':i.quantity)).join('، ')+'</p><select data-status="'+o.id+'">'+Object.entries(statusNames).map(([k,v])=>'<option value="'+k+'" '+(o.status===k?'selected':'')+'>'+v+'</option>').join('')+'</select> <a href="https://wa.me/2'+String(o.phone).replace(/^0/,'')+'?text='+encodeURIComponent('بخصوص طلبك '+o.order_code) +'" target="_blank">واتساب العميل</a></div>').join('')||'<p class="message">لا توجد طلبات بعد.</p>';}
+function renderAdminOrders(orders){
+  $('#adminOrders').innerHTML=orders.map(o=>'<div class="order-card"><b>'+esc(o.order_code)+' · '+esc(o.customer_name)+'</b><p>'+esc(o.phone)+' · '+esc(o.address)+'<br>الإجمالي: '+money(o.total)+' · '+new Date(o.created_at).toLocaleString('ar-EG')+'</p><p>'+o.items.map(i=>esc(i.name)+' × '+(i.grams?i.grams+' جم':i.quantity)).join('، ')+'</p><select data-status="'+o.id+'">'+Object.entries(statusNames).map(([k,v])=>'<option value="'+k+'" '+(o.status===k?'selected':'')+'>'+v+'</option>').join('')+'</select> <a href="https://wa.me/2'+String(o.phone).replace(/^0/,'')+'?text='+encodeURIComponent('بخصوص طلبك '+o.order_code) +'" target="_blank">واتساب العميل</a></div>').join('')||'<p class="message">لا توجد طلبات بعد.</p>';
+  const fresh=orders.filter(o=>o.status==='new').length;
+  $('#newOrderBadge').textContent=fresh+' طلب جديد';
+  $('#newOrderBadge').classList.toggle('has-new',fresh>0);
+}
+function playOrderAlert(){
+  try {
+    const Ctx=window.AudioContext||window.webkitAudioContext;
+    if(!Ctx)return;
+    alertAudioContext=alertAudioContext||new Ctx();
+    if(alertAudioContext.state==='suspended') alertAudioContext.resume();
+    const now=alertAudioContext.currentTime;
+    [0,0.22,0.44].forEach((offset,i)=>{
+      const osc=alertAudioContext.createOscillator(), gain=alertAudioContext.createGain();
+      osc.type='sine'; osc.frequency.value=[880,1046,1318][i];
+      gain.gain.setValueAtTime(0.0001,now+offset);
+      gain.gain.exponentialRampToValueAtTime(0.16,now+offset+0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001,now+offset+0.18);
+      osc.connect(gain);gain.connect(alertAudioContext.destination);
+      osc.start(now+offset);osc.stop(now+offset+0.19);
+    });
+  } catch(e){ console.warn('Order alert sound unavailable',e); }
+}
+async function pollNewOrders(){
+  try {
+    const orders=await api('/api/admin/orders');
+    const freshIds=orders.filter(o=>o.status==='new').map(o=>String(o.id));
+    const arrived=freshIds.filter(id=>!knownOrderIds.has(id));
+    if(knownOrderIds.size && arrived.length){
+      playOrderAlert();
+      $('#alertStatus').textContent='وصل '+arrived.length+' طلب جديد للتو.';
+      if('Notification' in window && Notification.permission==='granted'){
+        new Notification('طلب جديد - سوبر ماركت خالد حسن',{body:'وصل طلب جديد. افتح لوحة الإدارة لمراجعة التفاصيل.'});
+      }
+    }
+    knownOrderIds=new Set(freshIds);
+    renderAdminOrders(orders);
+  } catch(e){ console.warn('Order polling failed',e); }
+}
+async function enableOrderAlerts(){
+  alertsEnabled=true;
+  try {
+    const Ctx=window.AudioContext||window.webkitAudioContext;
+    if(Ctx){alertAudioContext=alertAudioContext||new Ctx();await alertAudioContext.resume();}
+    if('Notification' in window){
+      const permission=await Notification.requestPermission();
+      $('#alertStatus').textContent=permission==='granted'?'تم تفعيل إشعارات المتصفح والصوت.':'تم تفعيل الصوت داخل لوحة الإدارة. لم تسمح بإشعارات المتصفح.';
+    } else $('#alertStatus').textContent='تم تفعيل الصوت داخل لوحة الإدارة. المتصفح لا يدعم إشعارات النظام.';
+    playOrderAlert();
+    $('#enableOrderAlerts').textContent='التنبيهات مفعّلة';
+  } catch(e){$('#alertStatus').textContent='تعذر تفعيل إشعارات المتصفح؛ سيظل تحديث الطلبات داخل اللوحة متاحًا.';}
+}
+$('#enableOrderAlerts').onclick=enableOrderAlerts;
+async function loadAdmin(){
+  const [stats,prods,orders]=await Promise.all([api('/api/admin/stats'),api('/api/admin/products'),api('/api/admin/orders')]);
+  $('#stats').innerHTML=[['الطلبات',stats.orders],['المنتجات',stats.products],['طلبات جديدة',stats.new_orders],['إجمالي المبيعات',money(stats.revenue)]].map(x=>'<div class="stat"><b>'+x[1]+'</b><small>'+x[0]+'</small></div>').join('');
+  $('#adminProducts').innerHTML=prods.map(p=>'<div class="admin-row"><span>'+esc(p.name)+' · '+money(p.price)+(p.sale_type==='weight'?' / كيلو':'')+'</span><span><button data-edit-product="'+p.id+'">تعديل</button> <button data-delete-product="'+p.id+'">حذف</button></span></div>').join('')||'<p class="message">لم تتم إضافة منتجات بعد.</p>';
+  renderAdminOrders(orders);
+  knownOrderIds=new Set(orders.filter(o=>o.status==='new').map(o=>String(o.id)));
+  if(orderPollTimer)clearInterval(orderPollTimer);
+  orderPollTimer=setInterval(pollNewOrders,12000);
+}
 $('#productForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);let imageData='';const file=f.get('image');if(file&&file.size){if(file.size>1500000){$('#productMsg').textContent='الصورة أكبر من 1.5 ميجابايت';return;}imageData=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(file);});}try{await api('/api/admin/products',{method:'POST',body:JSON.stringify({name:f.get('name'),description:f.get('description'),categoryId:f.get('categoryId'),saleType:f.get('saleType'),price:f.get('price'),imageData})});e.target.reset();$('#productMsg').textContent='تمت إضافة المنتج';loadAdmin();}catch(err){$('#productMsg').textContent=err.message;}};
 $('#adminProducts').addEventListener('click',async e=>{const edit=e.target.closest('[data-edit-product]');if(edit){const p=products.find(x=>Number(x.id)===Number(edit.dataset.editProduct));const all=await api('/api/admin/products');const item=all.find(x=>Number(x.id)===Number(edit.dataset.editProduct));if(!item)return;const name=prompt('اسم المنتج',item.name);if(name===null)return;const price=prompt('السعر بالجنيه'+(item.sale_type==='weight'?' للكيلو':''),item.price);if(price===null)return;const description=prompt('وصف المنتج',item.description||'');if(description===null)return;try{await api('/api/admin/products/'+item.id,{method:'PATCH',body:JSON.stringify({name,price,description,categoryId:item.category_id,saleType:item.sale_type})});await loadStore();await loadAdmin();}catch(err){alert(err.message);}return;}const b=e.target.closest('[data-delete-product]');if(b&&confirm('حذف المنتج؟')){await api('/api/admin/products/'+b.dataset.deleteProduct,{method:'DELETE',body:'{}'});await loadStore();loadAdmin();}});
 $('#adminOrders').addEventListener('change',async e=>{const s=e.target.closest('[data-status]');if(s){await api('/api/admin/orders/'+s.dataset.status+'/status',{method:'PATCH',body:JSON.stringify({status:s.value})});loadAdmin();}});
