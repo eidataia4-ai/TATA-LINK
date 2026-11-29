@@ -59,6 +59,10 @@ async function initDb() {
       total NUMERIC(12,2) NOT NULL, status TEXT NOT NULL DEFAULT 'new',
       items JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS admin_otps (
+      phone TEXT PRIMARY KEY, otp_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0, sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
   for (const [id, name] of categories) {
     await pool.query('INSERT INTO categories(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name', [id, name]);
@@ -146,24 +150,91 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
   } catch (e) { console.error('order error', e.message); res.status(500).json({ error: 'تعذر حفظ الطلب' }); }
 });
 
-app.post('/api/auth/request-otp', loginLimiter, (_req, res) => {
-  if (!process.env.SMS_PROVIDER_URL || !process.env.SMS_PROVIDER_TOKEN) {
-    return res.status(503).json({ error: 'تسجيل الدخول برمز SMS غير مفعّل بعد؛ يلزم ربط مزود رسائل.' });
+const otpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 3, standardHeaders: true, legacyHeaders: false });
+function normalizeEgyptPhone(value) {
+  let n = String(value || '').replace(/[\\s()-]/g, '');
+  if (n.startsWith('+')) n = n.slice(1);
+  if (n.startsWith('0')) n = '2' + n;
+  if (/^1[0125]\\d{8}$/.test(n)) n = '20' + n;
+  return n;
+}
+function adminPhone() { return normalizeEgyptPhone(process.env.ADMIN_PHONE || '01115248771'); }
+function hashOtp(phone, otp) {
+  return crypto.createHmac('sha256', sessionSecret).update(phone + ':' + otp).digest('hex');
+}
+
+app.post('/api/auth/request-otp', otpLimiter, sameOrigin, async (req, res) => {
+  const phone = normalizeEgyptPhone(req.body && req.body.phone);
+  if (!phone || phone !== adminPhone()) return res.status(403).json({ error: 'رقم الهاتف غير مصرح له' });
+  const { SMS_MISR_USERNAME, SMS_MISR_PASSWORD, SMS_MISR_SENDER, SMS_MISR_TEMPLATE } = process.env;
+  if (!SMS_MISR_USERNAME || !SMS_MISR_PASSWORD || !SMS_MISR_SENDER || !SMS_MISR_TEMPLATE) {
+    return res.status(503).json({ error: 'خدمة الرسائل لم تُربط بعد. أضف بيانات SMS Misr في إعدادات السيرفر.' });
   }
-  return res.status(501).json({ error: 'يلزم إعداد تكامل مزود الرسائل قبل تفعيل OTP.' });
+  try {
+    const otp = String(crypto.randomInt(100000, 1000000));
+    const form = new URLSearchParams({
+      environment: process.env.SMS_MISR_ENV === '1' ? '1' : '2',
+      username: SMS_MISR_USERNAME,
+      password: SMS_MISR_PASSWORD,
+      sender: SMS_MISR_SENDER,
+      mobile: phone,
+      template: SMS_MISR_TEMPLATE,
+      otp
+    });
+    const response = await fetch('https://smsmisr.com/api/OTP/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form,
+      signal: AbortSignal.timeout(15000)
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || String(result.code || '') !== '1901') {
+      console.error('SMS Misr OTP rejected:', response.status, result.code || 'no-code');
+      return res.status(502).json({ error: 'مزود الرسائل لم يقبل إرسال الرمز. راجع اعتماد القالب ورصيد الحساب.' });
+    }
+    await pool.query(
+      `INSERT INTO admin_otps(phone,otp_hash,expires_at,attempts,sent_at)
+       VALUES($1,$2,NOW()+INTERVAL '5 minutes',0,NOW())
+       ON CONFLICT(phone) DO UPDATE SET otp_hash=EXCLUDED.otp_hash,expires_at=EXCLUDED.expires_at,attempts=0,sent_at=NOW()`,
+      [phone, hashOtp(phone, otp)]
+    );
+    res.json({ ok: true, message: 'تم إرسال رمز التحقق إلى هاتف الإدارة.' });
+  } catch (e) {
+    console.error('OTP send error:', e.message);
+    res.status(502).json({ error: 'تعذر الاتصال بخدمة الرسائل حالياً.' });
+  }
 });
 
 app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
-  const { phone, password } = req.body || {};
-  if (!process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD.length < 12 || sessionSecret.length < 32) {
-    return res.status(503).json({ error: 'إعدادات الإدارة غير مكتملة على السيرفر' });
+  const phone = normalizeEgyptPhone(req.body && req.body.phone);
+  const otp = String(req.body && req.body.otp || '').trim();
+  if (phone !== adminPhone()) return res.status(401).json({ error: 'رقم الهاتف غير مصرح له' });
+  if (!/^\\d{6}$/.test(otp)) return res.status(400).json({ error: 'اكتب رمز التحقق المكوّن من 6 أرقام' });
+  try {
+    const r = await pool.query('SELECT otp_hash,expires_at,attempts FROM admin_otps WHERE phone=$1', [phone]);
+    const row = r.rows[0];
+    if (!row || new Date(row.expires_at).getTime() < Date.now()) {
+      await pool.query('DELETE FROM admin_otps WHERE phone=$1', [phone]);
+      return res.status(401).json({ error: 'انتهت صلاحية الرمز أو لم يتم طلبه. اطلب رمزاً جديداً.' });
+    }
+    if (row.attempts >= 5) {
+      await pool.query('DELETE FROM admin_otps WHERE phone=$1', [phone]);
+      return res.status(429).json({ error: 'تم تجاوز المحاولات. اطلب رمزاً جديداً.' });
+    }
+    const valid = safeEqual(hashOtp(phone, otp), row.otp_hash);
+    if (!valid) {
+      await pool.query('UPDATE admin_otps SET attempts=attempts+1 WHERE phone=$1', [phone]);
+      return res.status(401).json({ error: 'رمز التحقق غير صحيح' });
+    }
+    await pool.query('DELETE FROM admin_otps WHERE phone=$1', [phone]);
+    await new Promise((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
+    req.session.admin = true;
+    req.session.adminPhone = phone;
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('Admin OTP verification error:', e.message);
+    res.status(500).json({ error: 'تعذر إتمام تسجيل الدخول' });
   }
-  if (String(phone || '').replace(/\s/g, '') !== (process.env.ADMIN_PHONE || '01115248771') || !safeEqual(password, process.env.ADMIN_PASSWORD)) {
-    return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
-  }
-  req.session.admin = true;
-  req.session.adminPhone = process.env.ADMIN_PHONE || '01115248771';
-  res.json({ ok: true });
 });
 app.get('/api/admin/me', (req, res) => res.json({ authenticated: !!(req.session && req.session.admin) }));
 app.post('/api/admin/logout', sameOrigin, (req, res) => req.session.destroy(() => res.json({ ok: true })));
