@@ -41,3 +41,21 @@ Pair a device:
 ```
 
 Use the returned token as `Authorization: Bearer <token>` for the device-list and unpair endpoints. The unpair endpoint revokes only the device represented by that token; a request cannot remove a different device by supplying its ID.
+
+
+## Consent-based device sessions and file transfer
+
+The Android app now includes:
+- Explicit session requests addressed to a paired device.
+- An incoming-request inbox where the receiving device must accept or reject.
+- Session status and an explicit end-session action.
+- File sending only during an approved active session. The receiver sees the file name and size and must accept before upload.
+- File receiving through Android's document picker, with the receiver choosing where to save it.
+- A 10 MB per-file limit.
+
+These are signaling and file-relay features only. They do not provide remote screen viewing, touch injection, accessibility control, microphone/camera access, or unattended device administration. The user must manually check incoming requests in the app; push notifications and real-time background delivery are not implemented.
+
+Important current limitations:
+- Device registrations, session requests, and pending file transfers are in-memory and are cleared when the server restarts or redeploys.
+- Use a unique high-entropy pairing code and token secret in Railway variables. Do not publish or share them.
+- Treat the current APK as a development build until tested on two real Android devices and reviewed for production security.
