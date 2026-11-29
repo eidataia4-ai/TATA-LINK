@@ -7,6 +7,8 @@ const rateLimit = require('express-rate-limit');
 const multer = require('multer');
 const path = require('path');
 const crypto = require('crypto');
+const { promisify } = require('util');
+const scrypt = promisify(crypto.scrypt);
 
 const app = express();
 const sessionSecret = process.env.SESSION_SECRET || crypto.createHash('sha256').update(String(process.env.ADMIN_PASSWORD || '') + '|' + String(process.env.DATABASE_URL || '')).digest('hex');
@@ -59,11 +61,18 @@ async function initDb() {
       total NUMERIC(12,2) NOT NULL, status TEXT NOT NULL DEFAULT 'new',
       items JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS admin_otps (
       phone TEXT PRIMARY KEY, otp_hash TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0, sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
+  const existingAdminPassword = await pool.query("SELECT value FROM admin_settings WHERE key='password_hash'");
+  if (!existingAdminPassword.rowCount) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = await scrypt(String(process.env.ADMIN_PHONE || '01115248771'), salt, 64);
+    await pool.query("INSERT INTO admin_settings(key,value) VALUES('password_hash',$1) ON CONFLICT(key) DO NOTHING", [salt + ':' + hash.toString('hex')]);
+  }
   for (const [id, name] of categories) {
     await pool.query('INSERT INTO categories(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name', [id, name]);
   }
@@ -88,6 +97,24 @@ function safeEqual(a, b) {
   return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
 }
 function makeOrderCode(id) { return 'KH-' + String(1000 + Number(id)); }
+async function getAdminPasswordHash() {
+  const r = await pool.query("SELECT value FROM admin_settings WHERE key='password_hash'");
+  return r.rows[0] && r.rows[0].value;
+}
+async function verifyAdminPassword(password) {
+  const stored = await getAdminPasswordHash();
+  if (!stored) return false;
+  const [salt, expectedHex] = stored.split(':');
+  if (!salt || !expectedHex) return false;
+  const actual = await scrypt(String(password || ''), salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  return expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
+}
+async function saveAdminPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await scrypt(String(password), salt, 64);
+  await pool.query("INSERT INTO admin_settings(key,value) VALUES('password_hash',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", [salt + ':' + hash.toString('hex')]);
+}
 
 app.get('/health', async (_req, res) => {
   try { await pool.query('SELECT 1'); res.json({ ok: true, service: 'khaled-hassan-store' }); }
@@ -208,10 +235,8 @@ app.post('/api/auth/request-otp', otpLimiter, sameOrigin, async (req, res) => {
 app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
   const phone = normalizeEgyptPhone(req.body && req.body.phone);
   const password = String(req.body && req.body.password || '');
-  const adminPassword = String(process.env.ADMIN_PASSWORD || '');
   if (phone !== adminPhone()) return res.status(401).json({ error: 'رقم الهاتف غير مصرح له' });
-  if (!adminPassword) return res.status(503).json({ error: 'لم يتم إعداد كلمة مرور الإدارة بعد.' });
-  if (!safeEqual(password, adminPassword)) return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
+  if (!(await verifyAdminPassword(password))) return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
   try {
     await new Promise((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
     req.session.admin = true;
@@ -223,6 +248,15 @@ app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
   }
 });
 app.get('/api/admin/me', (req, res) => res.json({ authenticated: !!(req.session && req.session.admin) }));
+app.post('/api/admin/change-password', adminOnly, loginLimiter, sameOrigin, async (req, res) => {
+  const currentPassword = String(req.body && req.body.currentPassword || '');
+  const newPassword = String(req.body && req.body.newPassword || '');
+  if (!(await verifyAdminPassword(currentPassword))) return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
+  if (newPassword.length < 8 || newPassword.length > 128) return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل' });
+  if (newPassword === String(process.env.ADMIN_PHONE || '01115248771')) return res.status(400).json({ error: 'اختار كلمة مرور مختلفة عن رقم الهاتف' });
+  await saveAdminPassword(newPassword);
+  res.json({ ok: true, message: 'تم تغيير كلمة المرور بنجاح' });
+});
 app.post('/api/admin/logout', sameOrigin, (req, res) => req.session.destroy(() => res.json({ ok: true })));
 
 app.get('/api/admin/products', adminOnly, async (_req, res) => {
