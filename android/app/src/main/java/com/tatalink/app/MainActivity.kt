@@ -196,14 +196,14 @@ class MainActivity : Activity() {
                 val items = request("GET", "$base/api/files/inbox", null, token).optJSONArray("files") ?: JSONArray()
                 if (items.length() == 0) {
                     runOnUiThread { showStatus("لا توجد طلبات ملفات واردة.") }
-                    return@execute
+                } else {
+                    val item = items.getJSONObject(0)
+                    incomingTransferId = item.getString("transferId")
+                    incomingFileName = item.optString("name", "received-file")
+                    val size = item.optLong("size", 0)
+                    val from = item.optString("fromDeviceName", "جهاز")
+                    runOnUiThread { showStatus("طلب ملف من $from: $incomingFileName (${size} bytes). وافق أو ارفض.") }
                 }
-                val item = items.getJSONObject(0)
-                incomingTransferId = item.getString("transferId")
-                incomingFileName = item.optString("name", "received-file")
-                val size = item.optLong("size", 0)
-                val from = item.optString("fromDeviceName", "جهاز")
-                runOnUiThread { showStatus("طلب ملف من $from: $incomingFileName (${size} bytes). وافق أو ارفض."); }
             } catch (e: Exception) { runOnUiThread { showStatus("تعذر فحص الملفات: ${safeMessage(e)}") } }
         }
     }
