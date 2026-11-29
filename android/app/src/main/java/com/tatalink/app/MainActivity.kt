@@ -1,6 +1,9 @@
 package com.tatalink.app
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.Bundle
 import android.graphics.Color
 import android.graphics.Typeface
@@ -35,6 +38,10 @@ class MainActivity : Activity() {
     private lateinit var incomingRequestButton: Button
     private var incomingRequestId: String? = null
     private var activeRequestId: String? = null
+    private var selectedFileUri: Uri? = null
+    private var pendingUploadTransferId: String? = null
+    private var incomingTransferId: String? = null
+    private var incomingFileName: String = "received-file"
     private val navy = Color.rgb(8, 19, 33)
     private val panel = Color.rgb(16, 34, 56)
     private val white = Color.rgb(234, 242, 255)
@@ -111,6 +118,14 @@ class MainActivity : Activity() {
         card.addView(endSessionButton, matchWidth())
         sessionText = text("لا توجد جلسة نشطة. لا يبدأ الاتصال إلا بعد موافقة الطرف الآخر.", 14f, muted)
         card.addView(sessionText)
+        card.addView(space(14))
+        card.addView(text("نقل الملفات بموافقة المستلم (حد أقصى 10 MB)", 17f, white, true))
+        card.addView(button("اختيار ملف وإرسال طلب استلام") { chooseFileToSend() }, matchWidth())
+        card.addView(button("إرسال الملف بعد موافقة المستلم") { uploadApprovedFile() }, matchWidth())
+        card.addView(button("فحص طلبات الملفات الواردة") { checkFileInbox() }, matchWidth())
+        card.addView(button("الموافقة على أول ملف وارد") { respondFile(true) }, matchWidth())
+        card.addView(button("رفض أول ملف وارد") { respondFile(false) }, matchWidth())
+        card.addView(button("تنزيل الملف المقبول") { chooseDestinationForFile() }, matchWidth())
         unpairButton = button("فصل هذا الجهاز وإزالة بياناته") { unpairDevice() }
         card.addView(unpairButton, matchWidth())
         root.addView(space(20))
@@ -122,6 +137,136 @@ class MainActivity : Activity() {
         root.addView(text("يعمل التطبيق فقط عند طلبك. لا يلتقط الشاشة أو الصوت أو الملفات، ولا يستخدم صلاحيات تحكم خفية. لا تشارك رمز الربط أو بيانات الدخول مع أي شخص.", 13f, muted))
     }
 
+
+
+    private fun chooseFileToSend() {
+        if (prefs.getString("token", null) == null) { showStatus("اربط هذا الجهاز أولاً."); return }
+        if (activeRequestId == null) { showStatus("ابدأ جلسة اتصال بموافقة الطرف الآخر أولاً."); return }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
+        startActivityForResult(intent, 7001)
+    }
+
+    private fun createFileRequest(uri: Uri) {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: return
+        val target = peerIdInput.text.toString().trim()
+        if (target.isBlank()) { showStatus("أدخل معرّف الجهاز المستلم."); return }
+        var fileName = "shared-file"
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) fileName = cursor.getString(0) ?: fileName
+        }
+        val size = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        if (size < 1 || size > 10L * 1024 * 1024) { showStatus("حجم الملف يجب أن يكون من 1 بايت إلى 10 MB."); return }
+        selectedFileUri = uri
+        executor.execute {
+            try {
+                val body = JSONObject().put("targetDeviceId", target).put("name", fileName).put("size", size)
+                    .put("mimeType", contentResolver.getType(uri) ?: "application/octet-stream")
+                val result = request("POST", "$base/api/files/request", body, token)
+                pendingUploadTransferId = result.getString("transferId")
+                runOnUiThread { showStatus("تم إرسال طلب استلام الملف. انتظر موافقة الجهاز الآخر ثم اضغط إرسال الملف."); }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر طلب نقل الملف: ${safeMessage(e)}") } }
+        }
+    }
+
+    private fun uploadApprovedFile() {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: return
+        val id = pendingUploadTransferId ?: run { showStatus("اختر ملفًا وأرسل طلب استلام أولاً."); return }
+        val uri = selectedFileUri ?: return
+        executor.execute {
+            try {
+                val status = request("GET", "$base/api/files/status/$id", null, token).optString("status")
+                if (status != "accepted") throw IllegalStateException("لم يوافق المستلم بعد.")
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("تعذر قراءة الملف.")
+                if (bytes.size > 10 * 1024 * 1024) throw IllegalStateException("الملف أكبر من 10 MB.")
+                requestBytes("PUT", "$base/api/files/$id", bytes, token)
+                pendingUploadTransferId = null
+                selectedFileUri = null
+                runOnUiThread { showStatus("تم إرسال الملف. يمكن للمستلم تنزيله الآن.") }
+            } catch (e: Exception) { runOnUiThread { showStatus("لم يتم الإرسال: ${safeMessage(e)}") } }
+        }
+    }
+
+    private fun checkFileInbox() {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: return
+        executor.execute {
+            try {
+                val items = request("GET", "$base/api/files/inbox", null, token).optJSONArray("files") ?: JSONArray()
+                if (items.length() == 0) runOnUiThread { showStatus("لا توجد طلبات ملفات واردة."); return@execute }
+                val item = items.getJSONObject(0)
+                incomingTransferId = item.getString("transferId")
+                incomingFileName = item.optString("name", "received-file")
+                val size = item.optLong("size", 0)
+                val from = item.optString("fromDeviceName", "جهاز")
+                runOnUiThread { showStatus("طلب ملف من $from: $incomingFileName (${size} bytes). وافق أو ارفض."); }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر فحص الملفات: ${safeMessage(e)}") } }
+        }
+    }
+
+    private fun respondFile(accept: Boolean) {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: return
+        val id = incomingTransferId ?: run { showStatus("افحص طلبات الملفات أولاً."); return }
+        executor.execute {
+            try {
+                request("POST", "$base/api/files/respond", JSONObject().put("transferId", id).put("accept", accept), token)
+                runOnUiThread { showStatus(if (accept) "وافقت على الملف. انتظر إرساله ثم اضغط تنزيل الملف المقبول." else "تم رفض الملف."); }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر الرد على الملف: ${safeMessage(e)}") } }
+        }
+    }
+
+    private fun chooseDestinationForFile() {
+        incomingTransferId ?: run { showStatus("لا يوجد ملف وارد محفوظ."); return }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            putExtra(Intent.EXTRA_TITLE, incomingFileName)
+        }
+        startActivityForResult(intent, 7002)
+    }
+
+    private fun downloadApprovedFile(destination: Uri) {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: return
+        val id = incomingTransferId ?: return
+        executor.execute {
+            try {
+                val bytes = requestBytes("GET", "$base/api/files/$id", null, token)
+                contentResolver.openOutputStream(destination, "w")?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("تعذر حفظ الملف في الموقع المختار.")
+                incomingTransferId = null
+                runOnUiThread { showStatus("تم تنزيل الملف وحفظه في المكان الذي اخترته.") }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر تنزيل الملف: ${safeMessage(e)}") } }
+        }
+    }
+
+    private fun requestBytes(method: String, endpoint: String, body: ByteArray?, token: String): ByteArray {
+        val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = method; connectTimeout = 20000; readTimeout = 30000
+            setRequestProperty("Authorization", "Bearer $token")
+            if (body != null) { doOutput = true; setRequestProperty("Content-Type", "application/octet-stream") }
+        }
+        try {
+            if (body != null) connection.outputStream.use { it.write(body) }
+            if (connection.responseCode !in 200..299) {
+                val error = connection.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP ${connection.responseCode}"
+                throw IllegalStateException(error.take(120))
+            }
+            return connection.inputStream.use { it.readBytes() }
+        } finally { connection.disconnect() }
+    }
+
+    @Deprecated("Deprecated in Android API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            7001 -> createFileRequest(uri)
+            7002 -> downloadApprovedFile(uri)
+        }
+    }
 
     private fun requestSession() {
         val base = normalizedBase() ?: return
