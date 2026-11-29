@@ -207,32 +207,18 @@ app.post('/api/auth/request-otp', otpLimiter, sameOrigin, async (req, res) => {
 
 app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
   const phone = normalizeEgyptPhone(req.body && req.body.phone);
-  const otp = String(req.body && req.body.otp || '').trim();
+  const password = String(req.body && req.body.password || '');
+  const adminPassword = String(process.env.ADMIN_PASSWORD || '');
   if (phone !== adminPhone()) return res.status(401).json({ error: 'رقم الهاتف غير مصرح له' });
-  if (!/^\d{6}$/.test(otp)) return res.status(400).json({ error: 'اكتب رمز التحقق المكوّن من 6 أرقام' });
+  if (!adminPassword) return res.status(503).json({ error: 'لم يتم إعداد كلمة مرور الإدارة بعد.' });
+  if (!safeEqual(password, adminPassword)) return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
   try {
-    const r = await pool.query('SELECT otp_hash,expires_at,attempts FROM admin_otps WHERE phone=$1', [phone]);
-    const row = r.rows[0];
-    if (!row || new Date(row.expires_at).getTime() < Date.now()) {
-      await pool.query('DELETE FROM admin_otps WHERE phone=$1', [phone]);
-      return res.status(401).json({ error: 'انتهت صلاحية الرمز أو لم يتم طلبه. اطلب رمزاً جديداً.' });
-    }
-    if (row.attempts >= 5) {
-      await pool.query('DELETE FROM admin_otps WHERE phone=$1', [phone]);
-      return res.status(429).json({ error: 'تم تجاوز المحاولات. اطلب رمزاً جديداً.' });
-    }
-    const valid = safeEqual(hashOtp(phone, otp), row.otp_hash);
-    if (!valid) {
-      await pool.query('UPDATE admin_otps SET attempts=attempts+1 WHERE phone=$1', [phone]);
-      return res.status(401).json({ error: 'رمز التحقق غير صحيح' });
-    }
-    await pool.query('DELETE FROM admin_otps WHERE phone=$1', [phone]);
     await new Promise((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
     req.session.admin = true;
     req.session.adminPhone = phone;
     res.json({ ok: true });
   } catch (e) {
-    console.error('Admin OTP verification error:', e.message);
+    console.error('Admin login error:', e.message);
     res.status(500).json({ error: 'تعذر إتمام تسجيل الدخول' });
   }
 });
