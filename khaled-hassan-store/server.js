@@ -17,6 +17,8 @@ app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '3mb' }));
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, 'public')));
+// Private administration entry; never linked from the public storefront.
+app.get('/mk-admin-7f3c9', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : undefined,
@@ -233,14 +235,13 @@ app.post('/api/auth/request-otp', otpLimiter, sameOrigin, async (req, res) => {
 });
 
 app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
-  const phone = normalizeEgyptPhone(req.body && req.body.phone);
+  const username = String(req.body && req.body.username || '').trim();
   const password = String(req.body && req.body.password || '');
-  if (phone !== adminPhone()) return res.status(401).json({ error: 'رقم الهاتف غير مصرح له' });
+  if (!safeEqual(username, 'محمد خالد')) return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة' });
   if (!(await verifyAdminPassword(password))) return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
   try {
     await new Promise((resolve, reject) => req.session.regenerate(err => err ? reject(err) : resolve()));
     req.session.admin = true;
-    req.session.adminPhone = phone;
     res.json({ ok: true });
   } catch (e) {
     console.error('Admin login error:', e.message);
