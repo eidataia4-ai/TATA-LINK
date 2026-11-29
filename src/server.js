@@ -187,6 +187,11 @@ app.post("/api/files/request", auth, (req, res) => {
   fileTransfers.set(id, { id, sessionId: session.id, from: req.deviceId, to: targetDeviceId, name: name.replace(/[\\/\\\\]/g, "_"), size, mimeType: typeof mimeType === "string" ? mimeType.slice(0, 100) : "application/octet-stream", status: "pending", data: null, expiresAt: Date.now() + 10 * 60 * 1000 });
   res.status(201).json({ transferId: id, status: "pending" });
 });
+app.get("/api/files/status/:id", auth, (req, res) => {
+  const f = fileTransfers.get(req.params.id);
+  if (!f || f.from !== req.deviceId) return res.status(404).json({ error: "Transfer not found" });
+  res.json({ status: f.status, name: f.name, size: f.size });
+});
 app.get("/api/files/inbox", auth, (_req, res) => {
   cleanExpired();
   const items = [...fileTransfers.values()].filter(f => f.to === _req.deviceId && f.status === "pending")
