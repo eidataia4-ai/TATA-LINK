@@ -110,6 +110,116 @@ app.post("/api/unpair", auth, (req, res) => {
   res.json({ ok: true });
 });
 
+
+const sessions = new Map();
+const fileTransfers = new Map();
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+function cleanExpired() {
+  const now = Date.now();
+  for (const [id, s] of sessions) if (s.expiresAt < now || s.status === "ended") sessions.delete(id);
+  for (const [id, f] of fileTransfers) if (f.expiresAt < now || f.status === "downloaded") fileTransfers.delete(id);
+}
+function peerInGroup(id, group) {
+  const peer = devices.get(id);
+  return peer && peer.groupId === group ? peer : null;
+}
+app.post("/api/session/request", auth, (req, res) => {
+  cleanExpired();
+  const targetId = req.body?.targetDeviceId;
+  const target = typeof targetId === "string" ? peerInGroup(targetId, req.device.groupId) : null;
+  if (!target || targetId === req.deviceId) return res.status(400).json({ error: "Invalid target device" });
+  const active = [...sessions.values()].some(s => s.status === "active" && (s.from === req.deviceId || s.to === req.deviceId || s.from === targetId || s.to === targetId));
+  if (active) return res.status(409).json({ error: "One of the devices is already in a session" });
+  const pending = [...sessions.values()].some(s => s.status === "pending" && s.to === targetId && s.expiresAt > Date.now());
+  if (pending) return res.status(409).json({ error: "Target already has a pending request" });
+  const id = crypto.randomUUID();
+  const session = { id, from: req.deviceId, to: targetId, status: "pending", createdAt: new Date().toISOString(), expiresAt: Date.now() + 2 * 60 * 1000 };
+  sessions.set(id, session);
+  res.status(201).json({ requestId: id, status: "pending", expiresInSeconds: 120 });
+});
+app.get("/api/session/inbox", auth, (_req, res) => {
+  cleanExpired();
+  const items = [...sessions.values()].filter(s => s.to === _req.deviceId && s.status === "pending")
+    .map(s => ({ requestId: s.id, fromDeviceId: s.from, fromDeviceName: devices.get(s.from)?.name || "جهاز", createdAt: s.createdAt }));
+  res.json({ requests: items });
+});
+app.post("/api/session/respond", auth, (req, res) => {
+  cleanExpired();
+  const { requestId, accept } = req.body || {};
+  const s = sessions.get(requestId);
+  if (!s || s.to !== req.deviceId || s.status !== "pending") return res.status(404).json({ error: "Request not found or expired" });
+  if (typeof accept !== "boolean") return res.status(400).json({ error: "accept must be boolean" });
+  if (accept) {
+    const conflict = [...sessions.values()].some(x => x.id !== s.id && x.status === "active" && [x.from, x.to].some(id => id === s.from || id === s.to));
+    if (conflict) return res.status(409).json({ error: "A device is already in another session" });
+    s.status = "active";
+    s.acceptedAt = new Date().toISOString();
+    s.expiresAt = Date.now() + 30 * 60 * 1000;
+  } else {
+    s.status = "rejected";
+    s.expiresAt = Date.now() + 60 * 1000;
+  }
+  res.json({ ok: true, status: s.status });
+});
+app.get("/api/session/status", auth, (_req, res) => {
+  cleanExpired();
+  const s = [...sessions.values()].find(x => (x.from === _req.deviceId || x.to === _req.deviceId) && ["pending", "active"].includes(x.status));
+  if (!s) return res.json({ status: "none" });
+  res.json({ requestId: s.id, status: s.status, peerDeviceId: s.from === _req.deviceId ? s.to : s.from,
+    peerDeviceName: devices.get(s.from === _req.deviceId ? s.to : s.from)?.name || "جهاز",
+    expiresAt: s.expiresAt });
+});
+app.post("/api/session/end", auth, (req, res) => {
+  const s = sessions.get(req.body?.requestId);
+  if (!s || (s.from !== req.deviceId && s.to !== req.deviceId)) return res.status(404).json({ error: "Session not found" });
+  s.status = "ended";
+  s.expiresAt = Date.now() + 60 * 1000;
+  res.json({ ok: true });
+});
+app.post("/api/files/request", auth, (req, res) => {
+  cleanExpired();
+  const { targetDeviceId, name, size, mimeType } = req.body || {};
+  const session = [...sessions.values()].find(s => s.status === "active" && [s.from, s.to].includes(req.deviceId) && [s.from, s.to].includes(targetDeviceId));
+  if (!session || targetDeviceId === req.deviceId) return res.status(403).json({ error: "An approved active session is required" });
+  if (typeof name !== "string" || !name.trim() || name.length > 120 || !Number.isInteger(size) || size < 1 || size > MAX_FILE_BYTES)
+    return res.status(400).json({ error: "File must be between 1 byte and 10 MB" });
+  const id = crypto.randomUUID();
+  fileTransfers.set(id, { id, sessionId: session.id, from: req.deviceId, to: targetDeviceId, name: name.replace(/[\\/\\\\]/g, "_"), size, mimeType: typeof mimeType === "string" ? mimeType.slice(0, 100) : "application/octet-stream", status: "pending", data: null, expiresAt: Date.now() + 10 * 60 * 1000 });
+  res.status(201).json({ transferId: id, status: "pending" });
+});
+app.get("/api/files/inbox", auth, (_req, res) => {
+  cleanExpired();
+  const items = [...fileTransfers.values()].filter(f => f.to === _req.deviceId && f.status === "pending")
+    .map(f => ({ transferId: f.id, fromDeviceName: devices.get(f.from)?.name || "جهاز", name: f.name, size: f.size, mimeType: f.mimeType }));
+  res.json({ files: items });
+});
+app.post("/api/files/respond", auth, (req, res) => {
+  const f = fileTransfers.get(req.body?.transferId);
+  if (!f || f.to !== req.deviceId || f.status !== "pending") return res.status(404).json({ error: "File request not found" });
+  if (typeof req.body?.accept !== "boolean") return res.status(400).json({ error: "accept must be boolean" });
+  f.status = req.body.accept ? "accepted" : "rejected";
+  if (!req.body.accept) f.expiresAt = Date.now() + 60 * 1000;
+  res.json({ ok: true, status: f.status });
+});
+app.put("/api/files/:id", auth, express.raw({ type: "application/octet-stream", limit: "10mb" }), (req, res) => {
+  const f = fileTransfers.get(req.params.id);
+  if (!f || f.from !== req.deviceId || f.status !== "accepted") return res.status(403).json({ error: "Transfer not approved" });
+  if (!Buffer.isBuffer(req.body) || req.body.length !== f.size || req.body.length > MAX_FILE_BYTES)
+    return res.status(400).json({ error: "File size mismatch or limit exceeded" });
+  f.data = req.body;
+  f.status = "ready";
+  res.json({ ok: true, status: "ready" });
+});
+app.get("/api/files/:id", auth, (req, res) => {
+  const f = fileTransfers.get(req.params.id);
+  if (!f || f.to !== req.deviceId || f.status !== "ready" || !f.data) return res.status(404).json({ error: "File not ready or not addressed to this device" });
+  f.status = "downloaded";
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.setHeader("Content-Length", String(f.data.length));
+  res.setHeader("Content-Disposition", "attachment; filename*=UTF-8''" + encodeURIComponent(f.name));
+  res.send(f.data);
+});
+
 server.on("upgrade", (req, socket, head) => {
   let url;
   try { url = new URL(req.url, "http://localhost"); } catch { return socket.destroy(); }
