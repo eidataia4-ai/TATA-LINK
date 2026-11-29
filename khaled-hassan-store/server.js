@@ -152,10 +152,10 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
 
 const otpLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 3, standardHeaders: true, legacyHeaders: false });
 function normalizeEgyptPhone(value) {
-  let n = String(value || '').replace(/[\\s()-]/g, '');
+  let n = String(value || '').replace(/[\s()-]/g, '');
   if (n.startsWith('+')) n = n.slice(1);
   if (n.startsWith('0')) n = '2' + n;
-  if (/^1[0125]\\d{8}$/.test(n)) n = '20' + n;
+  if (/^1[0125]\d{8}$/.test(n)) n = '20' + n;
   return n;
 }
 function adminPhone() { return normalizeEgyptPhone(process.env.ADMIN_PHONE || '01115248771'); }
@@ -209,7 +209,7 @@ app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
   const phone = normalizeEgyptPhone(req.body && req.body.phone);
   const otp = String(req.body && req.body.otp || '').trim();
   if (phone !== adminPhone()) return res.status(401).json({ error: 'رقم الهاتف غير مصرح له' });
-  if (!/^\\d{6}$/.test(otp)) return res.status(400).json({ error: 'اكتب رمز التحقق المكوّن من 6 أرقام' });
+  if (!/^\d{6}$/.test(otp)) return res.status(400).json({ error: 'اكتب رمز التحقق المكوّن من 6 أرقام' });
   try {
     const r = await pool.query('SELECT otp_hash,expires_at,attempts FROM admin_otps WHERE phone=$1', [phone]);
     const row = r.rows[0];
