@@ -1,0 +1,18 @@
+{
+  "name": "khaled-hassan-supermarket",
+  "version": "1.0.0",
+  "private": true,
+  "description": "خالد حسن - متجر سوبر ماركت إلكتروني",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "connect-pg-simple": "10.0.0",
+    "express": "4.21.2",
+    "express-rate-limit": "7.5.1",
+    "express-session": "1.18.2",
+    "helmet": "8.1.0",
+    "multer": "2.0.2",
+    "pg": "8.16.3"
+  }
+}

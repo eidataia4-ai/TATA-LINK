@@ -1,0 +1,215 @@
+const express = require('express');
+const session = require('express-session');
+const PgSession = require('connect-pg-simple')(session);
+const { Pool } = require('pg');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const multer = require('multer');
+const path = require('path');
+const crypto = require('crypto');
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: '3mb' }));
+app.use(express.urlencoded({ extended: false }));
+app.use(express.static(path.join(__dirname, 'public')));
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : undefined,
+  max: 8,
+  idleTimeoutMillis: 30000
+});
+
+app.use(session({
+  store: new PgSession({ pool, tableName: 'user_sessions', createTableIfMissing: true }),
+  name: 'kh.sid',
+  secret: process.env.SESSION_SECRET || 'development-only-change-this-secret-before-launch',
+  resave: false,
+  saveUninitialized: false,
+  cookie: { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', maxAge: 8 * 60 * 60 * 1000 }
+}));
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 1.5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => cb(null, /^image\/(jpeg|png|webp)$/.test(file.mimetype))
+});
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false });
+const orderLimiter = rateLimit({ windowMs: 10 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false });
+
+const categories = [
+  ['dairy', 'ألبان وأجبان'], ['bakery', 'مخبوزات'], ['produce', 'خضروات وفواكه'],
+  ['cleaning', 'منظفات'], ['drinks', 'عصائر ومشروبات'], ['grocery', 'مواد غذائية']
+];
+
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS categories (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS products (
+      id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, description TEXT DEFAULT '',
+      category_id TEXT REFERENCES categories(id), sale_type TEXT NOT NULL CHECK (sale_type IN ('unit','weight')),
+      price NUMERIC(12,2) NOT NULL CHECK (price >= 0), image_data TEXT DEFAULT '',
+      active BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS orders (
+      id BIGSERIAL PRIMARY KEY, order_code TEXT UNIQUE NOT NULL, customer_name TEXT NOT NULL,
+      phone TEXT NOT NULL, address TEXT NOT NULL, notes TEXT DEFAULT '',
+      total NUMERIC(12,2) NOT NULL, status TEXT NOT NULL DEFAULT 'new',
+      items JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  for (const [id, name] of categories) {
+    await pool.query('INSERT INTO categories(id,name) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name', [id, name]);
+  }
+}
+
+function adminOnly(req, res, next) {
+  if (!req.session || req.session.admin !== true) return res.status(401).json({ error: 'يلزم تسجيل دخول الإدارة' });
+  next();
+}
+function sameOrigin(req, res, next) {
+  const origin = req.get('origin');
+  if (origin) {
+    try {
+      if (new URL(origin).host !== req.get('host')) return res.status(403).json({ error: 'طلب غير مسموح' });
+    } catch { return res.status(403).json({ error: 'طلب غير مسموح' }); }
+  }
+  next();
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(String(a || ''));
+  const bb = Buffer.from(String(b || ''));
+  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+function makeOrderCode(id) { return 'KH-' + String(1000 + Number(id)); }
+
+app.get('/health', async (_req, res) => {
+  try { await pool.query('SELECT 1'); res.json({ ok: true, service: 'khaled-hassan-store' }); }
+  catch { res.status(503).json({ ok: false }); }
+});
+
+app.get('/api/store', async (_req, res) => {
+  try {
+    const [cats, products] = await Promise.all([
+      pool.query('SELECT id,name FROM categories ORDER BY name'),
+      pool.query('SELECT id,name,description,category_id,sale_type,price,image_data FROM products WHERE active=TRUE ORDER BY id DESC')
+    ]);
+    res.json({ categories: cats.rows, products: products.rows });
+  } catch { res.status(500).json({ error: 'تعذر تحميل المنتجات' }); }
+});
+
+app.post('/api/orders', orderLimiter, async (req, res) => {
+  const { customerName, phone, address, notes = '', items } = req.body || {};
+  if (!customerName || !phone || !address || !Array.isArray(items) || !items.length || items.length > 40) {
+    return res.status(400).json({ error: 'راجع بيانات الطلب' });
+  }
+  try {
+    const ids = [...new Set(items.map(x => Number(x.productId)).filter(Number.isInteger))];
+    if (!ids.length) return res.status(400).json({ error: 'السلة فارغة' });
+    const result = await pool.query('SELECT id,name,sale_type,price FROM products WHERE active=TRUE AND id = ANY($1::bigint[])', [ids]);
+    const byId = new Map(result.rows.map(p => [String(p.id), p]));
+    const calculated = [];
+    let total = 0;
+    for (const line of items) {
+      const p = byId.get(String(Number(line.productId)));
+      if (!p) return res.status(400).json({ error: 'أحد المنتجات لم يعد متاحاً' });
+      let quantity, grams = null, lineTotal;
+      if (p.sale_type === 'weight') {
+        if (line.amountEGP != null && Number(line.amountEGP) > 0) {
+          lineTotal = Math.round(Number(line.amountEGP) * 100) / 100;
+          grams = Math.round((lineTotal / Number(p.price)) * 1000);
+        } else {
+          grams = Math.round(Number(line.grams));
+          if (!Number.isFinite(grams) || grams <= 0 || grams > 50000) return res.status(400).json({ error: 'وزن غير صحيح' });
+          lineTotal = Math.round((grams / 1000) * Number(p.price) * 100) / 100;
+        }
+        quantity = grams / 1000;
+      } else {
+        quantity = Math.floor(Number(line.quantity));
+        if (!Number.isFinite(quantity) || quantity < 1 || quantity > 100) return res.status(400).json({ error: 'كمية غير صحيحة' });
+        lineTotal = Math.round(quantity * Number(p.price) * 100) / 100;
+      }
+      total += lineTotal;
+      calculated.push({ productId: Number(p.id), name: p.name, saleType: p.sale_type, quantity, grams, unitPrice: Number(p.price), lineTotal });
+    }
+    total = Math.round(total * 100) / 100;
+    const inserted = await pool.query(
+      'INSERT INTO orders(order_code,customer_name,phone,address,notes,total,items) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb) RETURNING id',
+      ['pending-' + crypto.randomUUID(), String(customerName).slice(0,100), String(phone).slice(0,30), String(address).slice(0,500), String(notes).slice(0,500), total, JSON.stringify(calculated)]
+    );
+    const id = inserted.rows[0].id;
+    const orderCode = makeOrderCode(id);
+    await pool.query('UPDATE orders SET order_code=$1 WHERE id=$2', [orderCode, id]);
+    res.status(201).json({ ok: true, orderCode, total });
+  } catch (e) { console.error('order error', e.message); res.status(500).json({ error: 'تعذر حفظ الطلب' }); }
+});
+
+app.post('/api/auth/request-otp', loginLimiter, (_req, res) => {
+  if (!process.env.SMS_PROVIDER_URL || !process.env.SMS_PROVIDER_TOKEN) {
+    return res.status(503).json({ error: 'تسجيل الدخول برمز SMS غير مفعّل بعد؛ يلزم ربط مزود رسائل.' });
+  }
+  return res.status(501).json({ error: 'يلزم إعداد تكامل مزود الرسائل قبل تفعيل OTP.' });
+});
+
+app.post('/api/admin/login', loginLimiter, sameOrigin, async (req, res) => {
+  const { phone, password } = req.body || {};
+  if (!process.env.ADMIN_PASSWORD || !process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
+    return res.status(503).json({ error: 'إعدادات الإدارة غير مكتملة على السيرفر' });
+  }
+  if (String(phone || '').replace(/\s/g, '') !== (process.env.ADMIN_PHONE || '01115248771') || !safeEqual(password, process.env.ADMIN_PASSWORD)) {
+    return res.status(401).json({ error: 'رقم الهاتف أو كلمة المرور غير صحيحة' });
+  }
+  req.session.admin = true;
+  req.session.adminPhone = process.env.ADMIN_PHONE || '01115248771';
+  res.json({ ok: true });
+});
+app.get('/api/admin/me', (req, res) => res.json({ authenticated: !!(req.session && req.session.admin) }));
+app.post('/api/admin/logout', sameOrigin, (req, res) => req.session.destroy(() => res.json({ ok: true })));
+
+app.get('/api/admin/products', adminOnly, async (_req, res) => {
+  const r = await pool.query('SELECT * FROM products ORDER BY id DESC');
+  res.json(r.rows);
+});
+app.post('/api/admin/products', adminOnly, sameOrigin, async (req, res) => {
+  const { name, description = '', categoryId, saleType, price, imageData = '' } = req.body || {};
+  if (!name || !categoryId || !['unit','weight'].includes(saleType) || !Number.isFinite(Number(price)) || Number(price) < 0) return res.status(400).json({ error: 'بيانات المنتج غير مكتملة' });
+  if (imageData && (!/^data:image\/(jpeg|png|webp);base64,/.test(imageData) || imageData.length > 2100000)) return res.status(400).json({ error: 'الصورة غير صالحة أو أكبر من المسموح' });
+  const r = await pool.query('INSERT INTO products(name,description,category_id,sale_type,price,image_data) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
+    [String(name).slice(0,120), String(description).slice(0,500), categoryId, saleType, Number(price), imageData]);
+  res.status(201).json(r.rows[0]);
+});
+app.patch('/api/admin/products/:id', adminOnly, sameOrigin, async (req, res) => {
+  const { name, description = '', categoryId, saleType, price, imageData } = req.body || {};
+  if (!name || !categoryId || !['unit','weight'].includes(saleType) || !Number.isFinite(Number(price)) || Number(price) < 0) return res.status(400).json({ error: 'بيانات المنتج غير صحيحة' });
+  const r = await pool.query('UPDATE products SET name=$1,description=$2,category_id=$3,sale_type=$4,price=$5,image_data=COALESCE($6,image_data) WHERE id=$7 RETURNING *',
+    [String(name).slice(0,120), String(description).slice(0,500), categoryId, saleType, Number(price), imageData || null, req.params.id]);
+  if (!r.rowCount) return res.status(404).json({ error: 'المنتج غير موجود' });
+  res.json(r.rows[0]);
+});
+app.delete('/api/admin/products/:id', adminOnly, sameOrigin, async (req, res) => {
+  await pool.query('DELETE FROM products WHERE id=$1', [req.params.id]);
+  res.json({ ok: true });
+});
+app.get('/api/admin/orders', adminOnly, async (_req, res) => {
+  const r = await pool.query('SELECT id,order_code,customer_name,phone,address,notes,total,status,items,created_at FROM orders ORDER BY created_at DESC LIMIT 200');
+  res.json(r.rows);
+});
+app.patch('/api/admin/orders/:id/status', adminOnly, sameOrigin, async (req, res) => {
+  const allowed = ['new','preparing','out_for_delivery','delivered','cancelled'];
+  if (!allowed.includes(req.body.status)) return res.status(400).json({ error: 'حالة غير صحيحة' });
+  const r = await pool.query('UPDATE orders SET status=$1 WHERE id=$2 RETURNING id,order_code,status', [req.body.status, req.params.id]);
+  if (!r.rowCount) return res.status(404).json({ error: 'الطلب غير موجود' });
+  res.json(r.rows[0]);
+});
+app.get('/api/admin/stats', adminOnly, async (_req, res) => {
+  const r = await pool.query(`SELECT (SELECT COUNT(*) FROM orders) AS orders,
+    (SELECT COUNT(*) FROM products WHERE active=TRUE) AS products,
+    (SELECT COUNT(*) FROM orders WHERE status='new') AS new_orders,
+    (SELECT COALESCE(SUM(total),0) FROM orders WHERE status <> 'cancelled') AS revenue`);
+  res.json(r.rows[0]);
+});
+
+const port = Number(process.env.PORT || 3000);
+initDb().then(() => app.listen(port, '0.0.0.0', () => console.log('Khaled Hassan store listening on ' + port)))
+  .catch(err => { console.error('Database initialization failed:', err.message); process.exit(1); });
