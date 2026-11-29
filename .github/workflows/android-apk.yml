@@ -37,6 +37,14 @@ jobs:
           "$BUILD_TOOLS/zipalign" -c -v 4 "$APK"
           "$BUILD_TOOLS/aapt" dump badging "$APK"
           "$BUILD_TOOLS/aapt" dump permissions "$APK"
+      - name: Package complete project source
+        run: git archive --format=zip --output=TATA-LINK-source.zip HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tata-link-project-source
+          path: TATA-LINK-source.zip
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: tata-link-android-debug-clean
