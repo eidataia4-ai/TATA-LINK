@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TATA LINK</title><style>
+:root{color-scheme:dark;font-family:system-ui;background:#081321;color:#eaf2ff}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}
+main{width:min(720px,100%);background:#102238;border:1px solid #29425e;border-radius:22px;padding:28px;box-sizing:border-box}
+h1{margin:0;font-size:2rem}p{color:#b8c9dc;line-height:1.6}.pill{display:inline-block;padding:7px 12px;border-radius:99px;background:#183d36;color:#8ef0c0}
+small{color:#91a8c0}a{color:#8dc7ff}
+</style></head><body><main><span class="pill">Server foundation</span><h1>TATA LINK</h1>
+<p>A consent-based foundation for pairing devices and relaying connection setup messages.</p>
+<p id="status">Checking server status…</p>
+<p><small>This server does not capture screens, access files, read notifications, or control devices. Those capabilities require a separate Android app, explicit on-device permissions, and visible consent.</small></p>
+</main><script>
+fetch('/health').then(r=>r.json()).then(d=>{document.querySelector('#status').textContent=`Online · ${d.connectedDevices} connected device(s)`}).catch(()=>{document.querySelector('#status').textContent='Status unavailable'});
+</script></body></html>

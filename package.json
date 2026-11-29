@@ -1,0 +1,18 @@
+{
+  "name": "tata-link-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Consent-based signaling and relay foundation for TATA LINK",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "ws": "^8.18.0"
+  }
+}
