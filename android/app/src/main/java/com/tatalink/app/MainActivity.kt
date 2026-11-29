@@ -244,6 +244,7 @@ class MainActivity : Activity() {
                     for (i in 0 until array.length()) {
                         val item = array.getJSONObject(i)
                         append("• ").append(item.optString("name", "جهاز"))
+                        append(" | ID: ").append(item.optString("id", ""))
                         append(if (item.optBoolean("connected")) " — متصل" else " — غير متصل")
                         append("\n")
                     }
