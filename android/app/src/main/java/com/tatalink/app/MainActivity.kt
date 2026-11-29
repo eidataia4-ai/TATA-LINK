@@ -30,6 +30,11 @@ class MainActivity : Activity() {
     private lateinit var pairButton: Button
     private lateinit var refreshButton: Button
     private lateinit var unpairButton: Button
+    private lateinit var peerIdInput: EditText
+    private lateinit var sessionText: TextView
+    private lateinit var incomingRequestButton: Button
+    private var incomingRequestId: String? = null
+    private var activeRequestId: String? = null
     private val navy = Color.rgb(8, 19, 33)
     private val panel = Color.rgb(16, 34, 56)
     private val white = Color.rgb(234, 242, 255)
@@ -89,6 +94,23 @@ class MainActivity : Activity() {
         card.addView(space(12))
         refreshButton = button("تحديث حالة الأجهزة") { refreshDevices() }
         card.addView(refreshButton, matchWidth())
+        card.addView(space(12))
+        card.addView(text("الاتصال بموافقة الجهاز الآخر", 17f, white, true))
+        peerIdInput = addField("معرّف الجهاز الآخر", "انسخ المعرّف من قائمة الأجهزة")
+        val requestSessionButton = button("إرسال طلب اتصال") { requestSession() }
+        card.addView(requestSessionButton, matchWidth())
+        incomingRequestButton = button("فحص طلبات الاتصال الواردة") { checkSessionInbox() }
+        card.addView(incomingRequestButton, matchWidth())
+        val acceptSessionButton = button("موافقة على طلب الاتصال") { respondSession(true) }
+        card.addView(acceptSessionButton, matchWidth())
+        val rejectSessionButton = button("رفض طلب الاتصال") { respondSession(false) }
+        card.addView(rejectSessionButton, matchWidth())
+        val statusSessionButton = button("حالة الجلسة الحالية") { sessionStatus() }
+        card.addView(statusSessionButton, matchWidth())
+        val endSessionButton = button("إنهاء الجلسة") { endSession() }
+        card.addView(endSessionButton, matchWidth())
+        sessionText = text("لا توجد جلسة نشطة. لا يبدأ الاتصال إلا بعد موافقة الطرف الآخر.", 14f, muted)
+        card.addView(sessionText)
         unpairButton = button("فصل هذا الجهاز وإزالة بياناته") { unpairDevice() }
         card.addView(unpairButton, matchWidth())
         root.addView(space(20))
@@ -98,6 +120,88 @@ class MainActivity : Activity() {
         root.addView(space(20))
         root.addView(text("الخصوصية والأمان", 18f, white, true))
         root.addView(text("يعمل التطبيق فقط عند طلبك. لا يلتقط الشاشة أو الصوت أو الملفات، ولا يستخدم صلاحيات تحكم خفية. لا تشارك رمز الربط أو بيانات الدخول مع أي شخص.", 13f, muted))
+    }
+
+
+    private fun requestSession() {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: run { showStatus("اربط هذا الجهاز أولاً."); return }
+        val peer = peerIdInput.text.toString().trim()
+        if (peer.isBlank()) { showStatus("أدخل معرّف الجهاز الآخر."); return }
+        setBusy(true)
+        executor.execute {
+            try {
+                val result = request("POST", "$base/api/session/request", JSONObject().put("targetDeviceId", peer), token)
+                activeRequestId = result.getString("requestId")
+                runOnUiThread { sessionText.text = "تم إرسال طلب الاتصال. انتظر موافقة الجهاز الآخر."; showStatus("طلب الاتصال قيد الانتظار."); setBusy(false) }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر إرسال الطلب: ${safeMessage(e)}"); setBusy(false) } }
+        }
+    }
+
+    private fun checkSessionInbox() {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: run { showStatus("اربط هذا الجهاز أولاً."); return }
+        setBusy(true)
+        executor.execute {
+            try {
+                val result = request("GET", "$base/api/session/inbox", null, token)
+                val items = result.optJSONArray("requests") ?: JSONArray()
+                if (items.length() == 0) {
+                    runOnUiThread { incomingRequestId = null; sessionText.text = "لا توجد طلبات اتصال واردة."; showStatus("لا توجد طلبات جديدة."); setBusy(false) }
+                } else {
+                    val item = items.getJSONObject(0)
+                    incomingRequestId = item.getString("requestId")
+                    val name = item.optString("fromDeviceName", "جهاز")
+                    runOnUiThread { sessionText.text = "طلب اتصال وارد من: $name. وافق فقط إذا كنت تعرف هذا الجهاز."; showStatus("يوجد طلب ينتظر قرارك."); setBusy(false) }
+                }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر فحص الطلبات: ${safeMessage(e)}"); setBusy(false) } }
+        }
+    }
+
+    private fun respondSession(accept: Boolean) {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: run { showStatus("اربط هذا الجهاز أولاً."); return }
+        val id = incomingRequestId ?: run { showStatus("افحص الطلبات الواردة أولاً."); return }
+        setBusy(true)
+        executor.execute {
+            try {
+                val result = request("POST", "$base/api/session/respond", JSONObject().put("requestId", id).put("accept", accept), token)
+                incomingRequestId = null
+                runOnUiThread { sessionText.text = if (accept) "وافقت على الاتصال. الجلسة مفعّلة ويمكنك إنهاؤها في أي وقت." else "تم رفض طلب الاتصال."; showStatus(if (accept) "تمت الموافقة." else "تم الرفض."); setBusy(false) }
+                if (accept) sessionStatus()
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر الرد: ${safeMessage(e)}"); setBusy(false) } }
+        }
+    }
+
+    private fun sessionStatus() {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: run { showStatus("اربط هذا الجهاز أولاً."); return }
+        executor.execute {
+            try {
+                val result = request("GET", "$base/api/session/status", null, token)
+                val status = result.optString("status", "none")
+                val message = when (status) {
+                    "active" -> "جلسة اتصال نشطة مع ${result.optString("peerDeviceName", "الجهاز الآخر")} — يمكنك إنهاؤها في أي وقت."
+                    "pending" -> "طلب الاتصال ما زال ينتظر الموافقة."
+                    else -> "لا توجد جلسة نشطة."
+                }
+                if (status == "active") activeRequestId = result.optString("requestId")
+                runOnUiThread { sessionText.text = message; showStatus("تم تحديث حالة الجلسة.") }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر جلب الحالة: ${safeMessage(e)}") } }
+        }
+    }
+
+    private fun endSession() {
+        val base = normalizedBase() ?: return
+        val token = prefs.getString("token", null) ?: run { showStatus("اربط هذا الجهاز أولاً."); return }
+        val id = activeRequestId ?: run { showStatus("لا توجد جلسة معروفة لإنهائها."); return }
+        executor.execute {
+            try {
+                request("POST", "$base/api/session/end", JSONObject().put("requestId", id), token)
+                activeRequestId = null
+                runOnUiThread { sessionText.text = "تم إنهاء الجلسة."; showStatus("تم فصل الاتصال.") }
+            } catch (e: Exception) { runOnUiThread { showStatus("تعذر إنهاء الجلسة: ${safeMessage(e)}") } }
+        }
     }
 
     private fun pairDevice() {
